@@ -656,6 +656,82 @@ describe('evaluator execution control', () => {
     expect(onResult).not.toHaveBeenCalled();
   });
 
+  it.each(['setup', 'flush', 'return'] as const)(
+    'leaves suite deadline backfill intact during a pending timeout hook (%s)',
+    async (phase) => {
+      useEvaluationTimers();
+      vi.setSystemTime(0);
+      const blocked = createDeferred<void>();
+      const pendingSetup = phase === 'setup';
+      const cleanup = vi.fn();
+      vi.spyOn(esm, 'importModule').mockResolvedValue({
+        beforeEach: async ({ test }: { test: TestCase }) => {
+          if (pendingSetup && test.vars?.slot === 1) {
+            await blocked.promise;
+          }
+        },
+        afterEach: async ({ result }: { result: EvaluateResult }) => {
+          if (result.testIdx === 1) {
+            cleanup(result.error);
+            await blocked.promise;
+          }
+        },
+      });
+      const provider: ApiProvider = {
+        id: () => 'slow-provider',
+        callApi: (_prompt, _context, options) =>
+          new Promise((_resolve, reject) => {
+            options?.abortSignal?.addEventListener('abort', () => reject(new Error('stopped')), {
+              once: true,
+            });
+          }),
+      };
+      const record = new Eval({});
+      if (phase === 'flush') {
+        const addPrompts = record.addPrompts.bind(record);
+        vi.spyOn(record, 'addPrompts').mockImplementation(async (prompts) => {
+          if (record.results.length) {
+            blocked.resolve();
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+          await addPrompts(prompts);
+        });
+      }
+      // Another worker hits the suite deadline with tests still queued.
+      // Test 1 is either in setup or handling its own earlier timeout.
+      const pending = evaluate(
+        {
+          ...singleStep(provider),
+          tests: [0, 1, 2, 3].map((slot) => ({ vars: { slot } })),
+          extensions: ['file://extension.js:beforeEach', 'file://extension.js:afterEach'],
+        },
+        record,
+        { timeoutMs: pendingSetup ? 120 : 60, maxConcurrency: 2, maxEvalTimeMs: 100 },
+      );
+      try {
+        await vi.advanceTimersByTimeAsync(60);
+        if (!pendingSetup) {
+          expect(cleanup).toHaveBeenCalledWith(expect.stringContaining('timed out after 60ms'));
+        }
+        await vi.advanceTimersByTimeAsync(40);
+        await pending;
+        // Let the later step timer fire while setup is still pending.
+        await vi.advanceTimersByTimeAsync(21);
+      } finally {
+        blocked.resolve();
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(cleanup).toHaveBeenCalledTimes(pendingSetup ? 0 : 1);
+      const summary = await record.toEvaluateSummary();
+      expect(summary.results.map((row) => row.testIdx).sort()).toEqual([0, 1, 2, 3]);
+      expect(summary.results.find((row) => row.testIdx === 1)?.error).toBe(
+        'Evaluation exceeded max duration of 100ms',
+      );
+      expect(summary.stats.errors).toBe(4);
+      expect(record.prompts[0].metrics?.testErrorCount).toBe(4);
+    },
+  );
+
   it('keeps a timed-out output out of select-best', async () => {
     useEvaluationTimers();
     const gradingStarted = createDeferred<void>();

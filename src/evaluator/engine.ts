@@ -2048,6 +2048,7 @@ interface EvalProcessingContext {
   rowsWithMaxScoreAssertion: Set<number>;
   rowsWithSelectBestAssertion: Set<number>;
   runEvalOptionsLength: number;
+  suiteFinalizing?: boolean;
   targetErrorAbortController: AbortController;
   targetErrorStatus?: number;
   targetUnavailable: boolean;
@@ -2816,6 +2817,10 @@ class Evaluator<TEvaluation extends EvaluationRecord, TResult extends Evaluation
     context: EvalProcessingContext,
     completedWork: CompletedRunWork,
   ) {
+    // The step timer can fire after the suite has already backfilled this test.
+    if (context.suiteFinalizing) {
+      throw error;
+    }
     const sanitizedTestCase = { ...evalStep.test };
     delete (sanitizedTestCase as Partial<AtomicTestCase>).provider;
 
@@ -2846,6 +2851,11 @@ class Evaluator<TEvaluation extends EvaluationRecord, TResult extends Evaluation
         getRepeatCacheNamespace(evalStep.repeatIndex, evalStep.evaluateOptions),
         () => applyAfterEachHooks(extensions, evalStep.test, timeoutResult),
       );
+      // A sibling may have stopped the queue during cleanup. Reject so the worker
+      // leaves this index for deadline backfill, even during the final prompt flush.
+      if (context.suiteFinalizing) {
+        throw error;
+      }
       clearReplayedDecision(evalStep.test, timeoutResult);
     }
     this.trackFinalJsonlResult(timeoutResult);
@@ -2962,6 +2972,7 @@ class Evaluator<TEvaluation extends EvaluationRecord, TResult extends Evaluation
       }
 
       if (isEvalTimedOut()) {
+        processingContext.suiteFinalizing = true;
         logger.warn(`Evaluation stopped after reaching max duration (${maxEvalTimeMs}ms)`);
       } else if (!processingContext.targetUnavailable) {
         return this.saveInterruptedEval({
