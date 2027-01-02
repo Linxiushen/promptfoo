@@ -673,18 +673,35 @@ describe('evaluator execution control', () => {
         afterEach: async ({ result }: { result: EvaluateResult }) => {
           if (result.testIdx === 1) {
             cleanup(result.error);
+            // Hook-local mutations must not reach a suite placeholder.
+            if (result.response?.tokenUsage) {
+              result.response.tokenUsage.total = 999;
+            }
             await blocked.promise;
           }
         },
       });
       const provider: ApiProvider = {
         id: () => 'slow-provider',
-        callApi: (_prompt, _context, options) =>
-          new Promise((_resolve, reject) => {
+        callApi: async (_prompt, context, options) => {
+          if (context?.vars?.slot === 1) {
+            const target = {
+              id: () => 'fixture',
+              callApi: async () => ({
+                output: 'hidden',
+                cost: 0.25,
+                tokenUsage: { total: 5, numRequests: 1 },
+              }),
+            };
+            await callTargetProvider(target, 'first');
+            await callTargetProvider(target, 'second');
+          }
+          return new Promise((_resolve, reject) => {
             options?.abortSignal?.addEventListener('abort', () => reject(new Error('stopped')), {
               once: true,
             });
-          }),
+          });
+        },
       };
       const record = new Eval({});
       if (phase === 'flush') {
@@ -727,6 +744,22 @@ describe('evaluator execution control', () => {
       expect(summary.results.find((row) => row.testIdx === 1)?.error).toBe(
         'Evaluation exceeded max duration of 100ms',
       );
+      if (!pendingSetup) {
+        const row = summary.results.find((item) => item.testIdx === 1);
+        expect(row?.response?.output).toBeUndefined();
+        expect(row).toMatchObject({
+          cost: 0.5,
+          incurredCost: 0.5,
+          tokenUsage: { total: 10, numRequests: 2 },
+          response: { cost: 0.5, tokenUsage: { total: 10, numRequests: 2 } },
+        });
+        expect(summary.stats.tokenUsage.total).toBe(10);
+        expect(record.prompts[0].metrics).toMatchObject({
+          cost: 0.5,
+          incurredCost: 0.5,
+          tokenUsage: { total: 10 },
+        });
+      }
       expect(summary.stats.errors).toBe(4);
       expect(record.prompts[0].metrics?.testErrorCount).toBe(4);
     },

@@ -2305,6 +2305,10 @@ class Evaluator<TEvaluation extends EvaluationRecord, TResult extends Evaluation
   rateLimitRegistry: RateLimitRegistry | undefined;
   private readonly comparisonProviders = new Map<string, ComparisonProviders>();
   private readonly currentResultKeys = new Set<string>();
+  private readonly pendingTimeoutUsage = new Map<
+    number,
+    Pick<EvaluateResult, 'cost' | 'incurredCost' | 'tokenUsage' | 'response'>
+  >();
   private readonly retryErrorResultIds = new Set(
     cliState.retryMode ? cliState._retryErrorResultIds : [],
   );
@@ -2538,6 +2542,10 @@ class Evaluator<TEvaluation extends EvaluationRecord, TResult extends Evaluation
     metrics.assertFailCount +=
       row.gradingResult?.componentResults?.filter((r) => !r.pass).length || 0;
     metrics.totalLatencyMs += row.latencyMs || 0;
+    this.trackPromptUsage(metrics, row);
+  }
+
+  private trackPromptUsage(metrics: PromptMetrics, row: EvaluateResult) {
     accumulateResponseTokenUsage(metrics.tokenUsage, row.response, {
       countCachedAsRequest: (row.tokenUsage?.numRequests ?? 0) > 0,
     });
@@ -2846,6 +2854,15 @@ class Evaluator<TEvaluation extends EvaluationRecord, TResult extends Evaluation
     // The deadline also covers beforeEach. Never run cleanup concurrently with setup,
     // and expose only the timeout row after the payload retention decision.
     if (completedWork.beforeEachCompleted && context.testSuite.extensions?.length) {
+      // Extensions suppress output above. Snapshot only retained accounting before
+      // the hook can mutate nested usage or the suite can backfill this index.
+      const { cost, incurredCost, tokenUsage, response } = timeoutResult;
+      if (response) {
+        this.pendingTimeoutUsage.set(
+          index,
+          structuredClone({ cost, incurredCost, tokenUsage, response }),
+        );
+      }
       const extensions = context.testSuite.extensions;
       await withCacheNamespace(
         getRepeatCacheNamespace(evalStep.repeatIndex, evalStep.evaluateOptions),
@@ -2856,6 +2873,7 @@ class Evaluator<TEvaluation extends EvaluationRecord, TResult extends Evaluation
       if (context.suiteFinalizing) {
         throw error;
       }
+      this.pendingTimeoutUsage.delete(index);
       clearReplayedDecision(evalStep.test, timeoutResult);
     }
     this.trackFinalJsonlResult(timeoutResult);
@@ -3936,13 +3954,21 @@ class Evaluator<TEvaluation extends EvaluationRecord, TResult extends Evaluation
       }
       const evalStep = runEvalOptions[i];
       const timeoutResult = createMaxDurationTimeoutResult(evalStep, maxEvalTimeMs, startTime);
+      const usage = this.pendingTimeoutUsage.get(i);
+      if (usage) {
+        Object.assign(timeoutResult, usage);
+        this.pendingTimeoutUsage.delete(i);
+      }
       this.trackFinalJsonlResult(timeoutResult);
       await this.store.appendResult(timeoutResult);
-      this.stats.errors++;
+      this.trackRowStats(timeoutResult);
       const { metrics } = prompts[evalStep.promptIdx];
       if (metrics) {
         metrics.testErrorCount += 1;
         metrics.totalLatencyMs += timeoutResult.latencyMs;
+        if (usage) {
+          this.trackPromptUsage(metrics, timeoutResult);
+        }
       }
     }
   }
