@@ -117,7 +117,11 @@ import { compileDerivedMetricFormula } from './derivedMetricFormula';
 import { PromptSuggestionsRejectedError, ticketRevisionRetryError } from './errors';
 import { MetaTicketRevisions } from './metaTicketRevisions';
 import { getResultIndexKey } from './resultIndex';
-import { PROMPTFOO_METADATA_KEY, sanitizeResultForJsonlArtifact } from './resultProcessing';
+import {
+  PROMPTFOO_METADATA_KEY,
+  sanitizeResultForJsonlArtifact,
+  serializeResultProviderRefs,
+} from './resultProcessing';
 import {
   ABORTED_GRADING_PREFIX,
   applyGradingError,
@@ -2144,6 +2148,8 @@ function reservePromptEvalCount(context: EvalProcessingContext, promptIdx: numbe
   return context.promptEvalCounts[promptIdx];
 }
 
+const cloneTimeoutInputs = Clone({ circles: true });
+
 function createEvalStepTimeoutResult(
   evalStep: RunEvalOptions,
   sanitizedTestCase: AtomicTestCase,
@@ -2305,9 +2311,9 @@ class Evaluator<TEvaluation extends EvaluationRecord, TResult extends Evaluation
   rateLimitRegistry: RateLimitRegistry | undefined;
   private readonly comparisonProviders = new Map<string, ComparisonProviders>();
   private readonly currentResultKeys = new Set<string>();
-  private readonly pendingTimeoutUsage = new Map<
+  private readonly pendingTimeoutRows = new Map<
     number,
-    Pick<EvaluateResult, 'cost' | 'incurredCost' | 'tokenUsage' | 'response'>
+    Pick<EvaluateResult, 'testCase' | 'vars' | 'cost' | 'incurredCost' | 'tokenUsage' | 'response'>
   >();
   private readonly retryErrorResultIds = new Set(
     cliState.retryMode ? cliState._retryErrorResultIds : [],
@@ -2854,15 +2860,18 @@ class Evaluator<TEvaluation extends EvaluationRecord, TResult extends Evaluation
     // The deadline also covers beforeEach. Never run cleanup concurrently with setup,
     // and expose only the timeout row after the payload retention decision.
     if (completedWork.beforeEachCompleted && context.testSuite.extensions?.length) {
-      // Extensions suppress output above. Snapshot only retained accounting before
-      // the hook can mutate nested usage or the suite can backfill this index.
+      // The step's finally block has not published a replacement beforeEach test
+      // yet. Keep its inputs even if no call completed, isolated from hook edits.
       const { cost, incurredCost, tokenUsage, response } = timeoutResult;
-      if (response) {
-        this.pendingTimeoutUsage.set(
-          index,
-          structuredClone({ cost, incurredCost, tokenUsage, response }),
-        );
-      }
+      // Project grading providers before cloning so runtime clients stay out of the snapshot.
+      const { testCase } = cloneTimeoutInputs(
+        serializeResultProviderRefs({ testCase: sanitizedTestCase }),
+      );
+      this.pendingTimeoutRows.set(index, {
+        testCase,
+        vars: testCase.vars ?? {},
+        ...(response && structuredClone({ cost, incurredCost, tokenUsage, response })),
+      });
       const extensions = context.testSuite.extensions;
       await withCacheNamespace(
         getRepeatCacheNamespace(evalStep.repeatIndex, evalStep.evaluateOptions),
@@ -2873,7 +2882,7 @@ class Evaluator<TEvaluation extends EvaluationRecord, TResult extends Evaluation
       if (context.suiteFinalizing) {
         throw error;
       }
-      this.pendingTimeoutUsage.delete(index);
+      this.pendingTimeoutRows.delete(index);
       clearReplayedDecision(evalStep.test, timeoutResult);
     }
     this.trackFinalJsonlResult(timeoutResult);
@@ -3954,10 +3963,10 @@ class Evaluator<TEvaluation extends EvaluationRecord, TResult extends Evaluation
       }
       const evalStep = runEvalOptions[i];
       const timeoutResult = createMaxDurationTimeoutResult(evalStep, maxEvalTimeMs, startTime);
-      const usage = this.pendingTimeoutUsage.get(i);
-      if (usage) {
-        Object.assign(timeoutResult, usage);
-        this.pendingTimeoutUsage.delete(i);
+      const pending = this.pendingTimeoutRows.get(i);
+      if (pending) {
+        Object.assign(timeoutResult, pending);
+        this.pendingTimeoutRows.delete(i);
       }
       this.trackFinalJsonlResult(timeoutResult);
       await this.store.appendResult(timeoutResult);
@@ -3966,7 +3975,7 @@ class Evaluator<TEvaluation extends EvaluationRecord, TResult extends Evaluation
       if (metrics) {
         metrics.testErrorCount += 1;
         metrics.totalLatencyMs += timeoutResult.latencyMs;
-        if (usage) {
+        if (pending?.response) {
           this.trackPromptUsage(metrics, timeoutResult);
         }
       }

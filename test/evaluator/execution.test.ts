@@ -656,7 +656,7 @@ describe('evaluator execution control', () => {
     expect(onResult).not.toHaveBeenCalled();
   });
 
-  it.each(['setup', 'flush', 'return'] as const)(
+  it.each(['setup', 'flush', 'return', 'no usage'] as const)(
     'leaves suite deadline backfill intact during a pending timeout hook (%s)',
     async (phase) => {
       useEvaluationTimers();
@@ -666,14 +666,39 @@ describe('evaluator execution control', () => {
       const cleanup = vi.fn();
       vi.spyOn(esm, 'importModule').mockResolvedValue({
         beforeEach: async ({ test }: { test: TestCase }) => {
-          if (pendingSetup && test.vars?.slot === 1) {
-            await blocked.promise;
+          if (test.vars?.slot === 1) {
+            if (pendingSetup) {
+              await blocked.promise;
+            }
+            return {
+              test: {
+                ...test,
+                description: 'prepared',
+                provider,
+                options: { prefix: 'original' },
+                assert: [{ type: 'equals', value: 'initial', provider }],
+                metadata: { marker: { version: 'input' } },
+                vars: { ...test.vars, generated: 'input' },
+              },
+            };
           }
         },
         afterEach: async ({ result }: { result: EvaluateResult }) => {
           if (result.testIdx === 1) {
             cleanup(result.error);
             // Hook-local mutations must not reach a suite placeholder.
+            result.vars.generated = 'changed';
+            if (result.testCase?.options) {
+              result.testCase.options.prefix = 'changed';
+            }
+            const firstAssertion = result.testCase?.assert?.[0];
+            if (firstAssertion?.type === 'equals') {
+              firstAssertion.value = 'changed';
+            }
+            const marker = result.testCase?.metadata?.marker as { version: string } | undefined;
+            if (marker) {
+              marker.version = 'changed';
+            }
             if (result.response?.tokenUsage) {
               result.response.tokenUsage.total = 999;
             }
@@ -684,7 +709,7 @@ describe('evaluator execution control', () => {
       const provider: ApiProvider = {
         id: () => 'slow-provider',
         callApi: async (_prompt, context, options) => {
-          if (context?.vars?.slot === 1) {
+          if (phase !== 'no usage' && context?.vars?.slot === 1) {
             const target = {
               id: () => 'fixture',
               callApi: async () => ({
@@ -741,11 +766,26 @@ describe('evaluator execution control', () => {
       expect(cleanup).toHaveBeenCalledTimes(pendingSetup ? 0 : 1);
       const summary = await record.toEvaluateSummary();
       expect(summary.results.map((row) => row.testIdx).sort()).toEqual([0, 1, 2, 3]);
-      expect(summary.results.find((row) => row.testIdx === 1)?.error).toBe(
-        'Evaluation exceeded max duration of 100ms',
-      );
-      if (!pendingSetup) {
-        const row = summary.results.find((item) => item.testIdx === 1);
+      const row = summary.results.find((item) => item.testIdx === 1);
+      expect(row?.error).toBe('Evaluation exceeded max duration of 100ms');
+      if (pendingSetup) {
+        expect(row?.vars).toEqual({ slot: 1 });
+      } else {
+        expect(row).toMatchObject({
+          vars: { slot: 1, generated: 'input' },
+          testCase: {
+            description: 'prepared',
+            options: { prefix: 'original' },
+            assert: [{ type: 'equals', value: 'initial', provider: { id: 'slow-provider' } }],
+            metadata: { marker: { version: 'input' } },
+            vars: { slot: 1, generated: 'input' },
+          },
+        });
+      }
+      expect(row?.testCase?.provider).toBeUndefined();
+      if (phase === 'no usage') {
+        expect(row?.response).toBeUndefined();
+      } else if (!pendingSetup) {
         expect(row?.response?.output).toBeUndefined();
         expect(row).toMatchObject({
           cost: 0.5,
